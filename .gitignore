@@ -1,0 +1,4 @@
+# Configuración y ejecutables locales de Matriz
+/.matriz/
+__pycache__/
+*.pyc
