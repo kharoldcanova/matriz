@@ -11,8 +11,13 @@ assert '/explore' not in [x[0] for x in suggest('/ex')] and '/explore' in [x[0] 
 assert [x[0] for x in suggest('/sp',True)]==['/spec']
 assert 'desactivado' in ns['command_help']('explore',False)
 assert '/explore idea' in ns['command_help']('explore',True)
-assert {name for name,_,_ in suggest('/')}==set(ns['COMMANDS'])|{'/simular'}
-assert [name for name,_,_ in suggest('/')][:3]==['/plan','/simular','/ruta']
+assert [x[0] for x in suggest('/')]==['@accion:crear','@grupo:configuracion','@grupo:diagnostico','@grupo:ayuda']
+assert [ns['entry_label'](name) for name,_,_ in suggest('/')]==['Crear plan','Configuración','Diagnóstico','Ayuda']
+assert [ns['entry_label'](name) for name,_,_ in suggest('/',False,{'tasks':True})]==[
+    'Crear plan','Revisar tarea','Configuración','Diagnóstico','Ayuda']
+assert [ns['entry_label'](name) for name,_,_ in suggest('/',False,{'confirming':True})]==[
+    'Aprobar/Rechazar','Detener','Configuración','Diagnóstico','Ayuda']
+assert not set(ns['COMMANDS']).intersection(name for name,_,_ in suggest('/'))
 assert not set(ns['COMMANDS']).intersection(('/flujo','/local','/fijo','/externo'))
 for shortcut in ns['FLOW_SHORTCUTS']:
     assert suggest(shortcut) is None and 'F4' in ns['command_help'](shortcut)
@@ -99,20 +104,53 @@ if not pid:
 def size(h,w):
     fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack('HHHH',h,w,0,0))
 def send(text): os.write(fd,(text+'\r').encode())
+seen=bytearray()
 def wait(text,timeout=6):
+    wanted=[text] if isinstance(text,str) else list(text)
     out=b''; deadline=time.monotonic()+timeout
     while time.monotonic()<deadline:
         if select.select([fd],[],[],.1)[0]:
-            try: out+=os.read(fd,65536)
+            try: data=os.read(fd,65536)
             except OSError: break
+            out+=data; seen.extend(data)
             assert b'no-publicar' not in out
-            if text.encode() in out: return
+            if all(t.encode() in out for t in wanted): return out
     raise AssertionError((text,out[-800:]))
 try:
-    size(34,115);wait('Describe una tarea')
+    size(34,115);wait(('OBJETIVO','Enter Crear plan'))
+    assert b'Revisar tarea' not in seen and b'Aprobar/Rechazar' not in seen
+    send('/clear')
+    os.write(fd,b'/')
+    frame=wait(('Modelos, modo local/externo','Ctrl+C Detener'))
+    assert b'Ctrl+C Detener' in frame
+    for _ in range(1 if b'Acciones  1/4' in frame else 2): os.write(fd,b'\x1bOB');time.sleep(.03)
+    os.write(fd,b'\r')  # Abre Configuración con 6 opciones.
+    wait(('Configuración  1/6','Ajustes'))
+    os.write(fd,b'\x1b');wait('Escribe el objetivo')
+    os.write(fd,b'/')
+    frame=wait(('Modelos, modo local/externo',))
+    for _ in range(3 if b'Acciones  1/4' in frame else 4): os.write(fd,b'\x1bOB');time.sleep(.03)
+    os.write(fd,b'\r');wait('Ayuda  1/2')
+    os.write(fd,b'\x1bOB');time.sleep(.05);os.write(fd,b'\r');wait('SEGURIDAD')
+    assert b'Crear plan' in seen and b'Lista completa' in seen
+    send('/clear');wait('Describe una tarea')
+    # Plan natural con lista numerada: error claro y ninguna tarea accionable.
+    seen_before=len(seen)
+    send('DIVIDIR-NATURAL-TUI');wait(('Plan no válido','No se delegó','/detalle'))
+    assert b'1. Revisar README' not in seen[seen_before:]
+    assert not Path('../mi repo-worker/nuevo.txt').exists()
+    send('/tarea 1');wait('No hay tareas disponibles')
+    # Formato TAREA legado con || y alcance shell: se rechaza y el bruto solo va a /detalle.
+    seen_before=len(seen)
+    send('DIVIDIR-MAL-TUI');wait(('Plan no válido','No se delegó','/detalle'))
+    assert b'TAREA: objetivo=Primero' not in seen[seen_before:]
+    send('/detalle');wait(('Detalle técnico del plan','Motivo:','TAREA: objetivo=Primero','|| true'))
+    os.write(fd,b'\x1b');wait('Escribe el objetivo')
+    assert not Path('../mi repo-worker/nuevo.txt').exists()
+    send('/clear');wait('Describe una tarea')
     send('/resources');wait('RAM libre')
     os.write(fd,b'/ex');wait('explore idea')
-    os.write(fd,b'\x1b\x15');wait('Escribe un mensaje')
+    os.write(fd,b'\x1b\x15');wait('Escribe el objetivo')
     # Menú en vivo: flecha CSI y Tab preparan /ruta, sin ejecutar un agente.
     os.write(fd,b'/ru');wait('Simular qué agentes y modelos elegiría Matriz')
     os.write(fd,b'\t');wait('/ruta')
@@ -122,48 +160,60 @@ try:
     # Esc solo cierra el menú. Recorre comandos sin reabrirlo, recupera el cursor del borrador.
     os.write(fd,b'/hlp\x1b');wait('historial')
     os.write(fd,b'\x1bOD\x1bOD\x1bOA\x1b[A');wait('revisar README')
-    os.write(fd,b'\x1bOB\x1b[B');send('e');wait('Ctrl+C cancelar')
+    os.write(fd,b'\x1bOB\x1b[B');send('e');wait('Ctrl+C Detener')
     os.write(fd,b'/auto ');wait('Pedir aprobación del plan')
     send('');wait('Se pedirá aprobación del plan')
     send('/help ruta');wait('Para ejecutar')
     send('/clear');wait('Describe una tarea')
-    send('/help');wait('AJUSTES')
+    send('/help');wait('SEGURIDAD')
     send('/explore ITERATIVO-TUI');wait('Pregunta 1 de 2');wait('¿Quién usará la herramienta?')
     send('personas nuevas');wait('Pregunta 2 de 2');wait('¿Debe funcionar sin conexión?')
     send('sí, sin conexión');wait('personas nuevas')
     size(16,48);time.sleep(.1);size(36,118);time.sleep(.1)
-    send('Crear módulo de prueba ACTIVIDAD-TUI');wait('prueba.py')
-    # OpenCode aún no ha terminado; F5 permite inspeccionar la actividad sin detenerlo.
+    send('Crear módulo de prueba ACTIVIDAD-TUI');wait('Planificador · preparando')
+    # El doble HTTP retiene la respuesta mientras se inspecciona F5.
+    for _ in range(100):
+        if (Path(os.environ['SMOKE_LOG_HOME'])/'plan-en-espera').exists(): break
+        time.sleep(.03)
+    else: raise AssertionError('El planificador local no llegó al doble HTTP')
     os.write(fd,b'\x1b[15~');wait('EN VIVO')
     size(23,46);wait('┊');size(36,118);wait('▷')
-    (Path.home()/'continuar').touch();wait('Delegar este plan');time.sleep(.08);send('n');wait('Solo plan')
+    (Path(os.environ['SMOKE_LOG_HOME'])/'continuar').touch();wait('Delegar este plan');time.sleep(.08);send('n');wait('Plan rechazado · No se delegó ninguna tarea')
     time.sleep(.1);os.write(fd,b'\x1b[15~');wait('Actividad · Planificador')
     os.write(fd,b'\x1bOC');wait('No se inició este agente')
     os.write(fd,b'q');time.sleep(.1)
     assert not Path('../mi repo-worker/nuevo.txt').exists()
     send('/auto on');wait('Delegación automática')
-    send('DIVIDIR-TUI');wait('Elige una con /tarea N')
+    send('DIVIDIR-TUI');wait(('Enter Revisar tarea','Alcance: Ajustar el límite en src/primero.py','Alcance: Ajustar el diálogo en src/segundo.py'))
     assert not Path('../mi repo-worker/nuevo.txt').exists()
+    os.write(fd,b'/');frame=wait(('Revisar tarea','Configuración'))
+    assert b'Copiar plan / resultado' not in frame
+    os.write(fd,b'\x1b');time.sleep(.1);os.write(fd,b'\x15')
     send('/tarea 3');wait('Número no válido')
-    send('/tarea 1');wait('solo esta tarea');time.sleep(.1);send('n');wait('Rechazado')
+    send('/tarea 1');wait('solo esta tarea');time.sleep(.1);send('n');wait('Plan rechazado · No se delegó ninguna tarea')
     assert not Path('../mi repo-worker/nuevo.txt').exists()
     send('/auto off');wait('Se pedirá aprobación del plan')
-    send('/tarea 2');wait('solo esta tarea');time.sleep(.1);send('s')
-    wait('Delegar este plan');time.sleep(.08);send('s');wait('Planificador → Obrero');wait('nuevo.txt');time.sleep(.1)
-    assert (Path.home()/'seleccion').read_text().splitlines()==['plan','obrero','test','revisar']
+    send('/tarea 2');wait(('solo esta tarea','Ctrl+C Detener'));time.sleep(.1);send('s')
+    wait('Autorizar prueba');time.sleep(.1);send('s')
+    # Un único búfer nuevo tras aprobar la tarea 2 conserva todo el resumen,
+    # incluso cuando ncurses escribe las tres líneas en la misma lectura.
+    wait(('Flujo completo','Pruebas: verificadas','Revisión: terminada'))
+    print('OK: resumen de la tarea 2 · Flujo completo · Pruebas: verificadas · Revisión: terminada',flush=True)
+    time.sleep(.1)
+    assert (Path(os.environ['SMOKE_LOG_HOME'])/'seleccion').read_text().splitlines()==['obrero','test','revisar']
     # Las respuestas a confirmaciones no aparecen en el historial de mensajes.
     os.write(fd,b'\x1bOA');wait('/tarea 2')
     os.write(fd,b'\x1b[A');wait('auto off')
-    os.write(fd,b'\x1b[B\x1bOB');wait('Escribe un mensaje')
+    os.write(fd,b'\x1b[B\x1bOB');wait('Escribe el objetivo')
     send('/agents');wait('Actividad · Revisor')
     size(22,46);time.sleep(.12);size(36,118);time.sleep(.12)
-    os.write(fd,b'\x1bOD');wait('Pruebas: 12/40')
+    os.write(fd,b'\x1bOD');wait('Pruebas: 1/1')
     os.write(fd,b'q');time.sleep(.1)
     send('/usage');wait('Contexto de entrada')
     time.sleep(.1)
-    # El terminal envía eventos SGR o flechas en modo de pantalla alterna.
-    os.write(fd,b'/mo\x1b[<64;6;6M');wait('Fin: volver')
-    os.write(fd,b'\x1bOA\x1b[<65;6;6M');send('dels');wait('plan: ollama/')
+    # Sin captura de ratón: RePág/AvPág desplazan el chat y la edición sigue disponible.
+    os.write(fd,b'/mo\x1b[5~');wait('Fin: volver')
+    os.write(fd,b'\x1b[6~');send('dels');wait('plan: ollama/')
     send('/cambios');wait('Enter abrir')
     send('');wait('Archivo · Obrero · nuevo.txt')
     os.write(fd,b'e');wait('Archivo · Obrero · nuevo.txt')
@@ -178,9 +228,9 @@ try:
     assert json.loads(Path('.matriz/perfil.json').read_text())['sdd'] is False
     send('');wait('SDD activado')
     assert json.loads(Path('.matriz/perfil.json').read_text())['sdd'] is True
-    os.write(fd,b'q');wait('Escribe un mensaje')
+    os.write(fd,b'q');wait('Escribe el objetivo')
     os.write(fd,b'/ex');wait('explore idea')
-    os.write(fd,b'\x1b\x15');wait('Escribe un mensaje')
+    os.write(fd,b'\x1b\x15');wait('Escribe el objetivo')
     send('/ajustes');wait('Modelos por rol');send('jjj');wait('Modelo · Obrero')
     send('k');wait('Guardar · Obrero');send('j');wait('Usar ollama/')
     os.write(fd,b'q');time.sleep(.12)
@@ -192,10 +242,37 @@ try:
         if done: pid=0;assert rc==0;break
         time.sleep(.05)
     assert not pid
+    for label in (b'Crear plan',b'Revisar tarea',b'Enter Rechazar',b'Ctrl+C Detener'):
+        assert label in seen,label
 finally:
     os.close(fd)
     if pid:
         try: os.kill(pid,signal.SIGKILL)
         except ProcessLookupError: pass
         os.waitpid(pid,0)
-print('OK: TUI, diagrama, comandos, historial, Markdown, rueda, archivos, cambios, modelos, métricas y salida')
+# Segunda sesión: NO_COLOR y terminal estrecha siguen siendo usables.
+pid,fd=pty.fork()
+if not pid:
+    os.environ.update(TERM='xterm-256color',NO_COLOR='1')
+    os.environ.update(LANG='C.UTF-8',LC_ALL='C.UTF-8')
+    os.execl(str(Path.home()/'.local/bin/matriz'),'matriz')
+try:
+    size(24,46);wait(('Describe una tarea','Enter Crear plan'))
+    os.write(fd,b'/');wait('Acciones')
+    os.write(fd,b'\x1b\x15');time.sleep(.05)
+    send('/help ruta');wait('Para ejecutar')
+    send('/clear');wait('Describe una tarea')
+    size(7,24);frame=wait('Enter Crear plan')
+    send('/exit')
+    for _ in range(40):
+        done,rc=os.waitpid(pid,os.WNOHANG)
+        if done: pid=0;assert rc==0;break
+        time.sleep(.05)
+    assert not pid
+finally:
+    os.close(fd)
+    if pid:
+        try: os.kill(pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(pid,0)
+print('OK: TUI, acciones primarias, grupos, diagrama, comandos, historial, Markdown, desplazamiento, archivos, cambios, modelos, métricas, NO_COLOR y salida')
