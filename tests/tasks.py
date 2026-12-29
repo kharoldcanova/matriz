@@ -256,7 +256,8 @@ class Scope(unittest.TestCase):
         ui.confirm.return_value=True
         route={r:'fake' for r in (*outs,'revisar')}
         run=Mock()
-        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=run):
+        snapshots=iter(('base','editado','editado','editado'))
+        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:next(snapshots),tracked_snapshot=lambda:'x',run_test_command=run):
             with self.assertRaisesRegex(SystemExit,'JSON válido'): app['run_steps'](route,'obj true',True,(),ui)
         self.assertEqual(calls,['plan','obrero','test'])
         run.assert_not_called()
@@ -273,9 +274,67 @@ class Scope(unittest.TestCase):
         ui=Mock(auto=True); ui.jobs={r:app['Meter'](r,'fake') for r in (*outs,'revisar')}
         ui.confirm.return_value=True
         route={r:'fake' for r in (*outs,'revisar')}
-        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=lambda *a:(3,'rc=3')):
+        snapshots=iter(('base','editado','editado','editado'))
+        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:next(snapshots),tracked_snapshot=lambda:'x',run_test_command=lambda *a:(3,'rc=3')):
             with self.assertRaisesRegex(SystemExit,'código 3'): app['run_steps'](route,'obj true',True,(),ui)
         self.assertEqual(calls,['plan','obrero','test'])
+
+    def test_worker_zero_changes_stops_before_tests_and_preserves_full_objective(self):
+        from unittest.mock import Mock
+        calls=[]
+        objective='Modifica el lector.\n\n## Aceptación\nConserva los bytes y los errores.\n'+'Detalle '*720+'FINAL'
+
+        def execute(role,task,*args):
+            calls.append((role,task))
+            return self.single() if role=='plan' else 'Terminado'
+
+        approve=Mock(return_value=True)
+        with patch.dict(app,worker=Path('.'),execute=execute,validate=Mock(),confirm=approve,
+                        tree_snapshot=Mock(return_value='base'),review_context=Mock(return_value='')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit,'no dejó cambios'):
+                app['run_steps'](dict.fromkeys(('plan','obrero','test','revisar'),'fake'),objective,True,(),None)
+        self.assertEqual([role for role,_ in calls],['plan','obrero'])
+        self.assertEqual(calls[0][1],objective)
+        self.assertTrue(calls[1][1].startswith(objective+'\nPlan de referencia'))
+        for value in self.source['tareas'][0].values():
+            self.assertIn(value,calls[1][1])
+        approve.assert_called_once()
+
+    def test_no_write_requires_confirmation_and_skips_tests(self):
+        from unittest.mock import Mock
+        for approved in (False,True):
+            execute=Mock(return_value='El código cuenta estados.\nSIN ESCRITURA: el objetivo pide un resumen.')
+            confirm=Mock(return_value=approved)
+            with self.subTest(approved=approved), patch.dict(app,worker=Path('.'),execute=execute,validate=Mock(),
+                    confirm=confirm,tree_snapshot=Mock(return_value='base'),review_context=Mock(return_value='')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                route=dict.fromkeys(('obrero','test','revisar'),'fake')
+                if approved:
+                    self.assertIn('SIN ESCRITURA:',app['run_steps'](route,'Resume el lector',True,(),None))
+                else:
+                    with self.assertRaisesRegex(SystemExit,'no dejó cambios'):
+                        app['run_steps'](route,'Resume el lector',True,(),None)
+                execute.assert_called_once()
+                confirm.assert_called_once()
+
+    def test_test_inspection_overflow_never_authorizes_a_prefix(self):
+        from unittest.mock import MagicMock, Mock
+        proposal='{"runner":"unittest","archivo":"case.py","dependencias":["fixture.csv"]}'
+        for parts in ([proposal+' '*2048],[proposal,'x'*2048]):
+            process=MagicMock(returncode=0)
+            process.__enter__.return_value=process
+            process.stdout=[json.dumps({'type':'text','part':{'text':part}}) for part in parts]
+            with self.subTest(parts=len(parts)), patch.dict(app,worker=Path('.'),profile={'standalone':[]},
+                    config=Mock(return_value={}),version_context=Mock(return_value=''),validate=Mock(),
+                    tree_snapshot=Mock(return_value='base'),sandbox_wrap=Mock(return_value=([],None)),
+                    authorize_test=Mock()), patch.object(app['sp'],'Popen',return_value=process) as launch, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(SystemExit,'inspección devolvió .*máximo 2048'):
+                    app['run_steps']({'test':'fake','revisar':'fake'},'Comprueba el lector',True,(),None)
+                launch.assert_called_once()
+                self.assertIn('dependencias',launch.call_args.args[0][-1])
+                app['authorize_test'].assert_not_called()
 
     def test_parse_test_proposal(self):
         parse=app['parse_test_proposal']

@@ -59,22 +59,6 @@ class Ollama(BaseHTTPRequestHandler):
    self.end_headers()
    return
   assert self.path=='/api/chat' and not data['stream'] and 'tools' not in data
-  if data['format']['required']==['runner','archivo']:
-   schema=data['format']
-   assert not schema['additionalProperties']
-   assert schema['properties']['runner']['enum']==['unittest','doctest','pytest']
-   assert schema['properties']['archivo']['maxLength']==200
-   assert data['options']['num_ctx']==1024*int(data['model'].rsplit(':',1)[1][:-1])
-   inspection=data['messages'][-1]['content'].strip()
-   assert inspection in ('doctest prueba_doctest.txt','doctest prueba_doctest.txt (JSON-ROTO)')
-   content=json.dumps({'runner':'doctest','archivo':'prueba_doctest.txt'})
-   if 'JSON-ROTO' in inspection:
-    content+=' SALIDA-PRIVADA-SIMULADA'
-   body=json.dumps({'done':True,'done_reason':'stop','message':{'content':content}}).encode()
-   self.send_response(200)
-   self.end_headers()
-   self.wfile.write(body)
-   return
   tasks=data['format']['properties']['tareas']
   assert tasks['maxItems']==12 and not tasks['items']['additionalProperties']
   assert tasks['items']['required']==['objetivo','alcance','criterio','prueba']
@@ -203,7 +187,9 @@ if role=='obrero' and 'TEST-ROJA' in args[-1]:
  with open('prueba_doctest.txt','w') as f: f.write('>>> 2 + 2\n5\n')
 print(json.dumps({'type':'step_finish','part':{'cost':0.02,'tokens':{'input':2200,'output':42,'cache':{'read':300}}}}))
 if role=='test':
- verdict='doctest prueba_doctest.txt'+(' (JSON-ROTO)' if 'JSON-ROTO' in args[-1] else '')
+ assert 'JSON compacto' in args[-1] and 'dependencias' in args[-1]
+ verdict=json.dumps({'runner':'doctest','archivo':'prueba_doctest.txt','dependencias':[]})
+ if 'JSON-ROTO' in args[-1]: verdict+=' SALIDA-PRIVADA-SIMULADA'
  print(json.dumps({'type':'text','part':{'text':verdict}}))
 else:
  text='\n'.join(map(str,range(25)))
@@ -399,6 +385,7 @@ s"
 done
 [[ $(wc -l <../ollama.log) == "$calls" ]]
 if .matriz/matriz plan 'cancelado' <<<'n'; then exit 1; fi
+rm -- "../$repo-worker/nuevo.txt"
 .matriz/delegar-obrero.sh 'local' >../resumen
 [[ $(tail -1 ../fake-logs/runs) == ollama/matriz-qwen35-4b:* ]]
 [[ $(tail -1 ../ollama.log) == stop\ matriz-qwen35-4b:* ]]

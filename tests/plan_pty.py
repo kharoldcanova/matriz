@@ -10,6 +10,7 @@ first={'objetivo':'Conservar | y ||','alcance':'Ajustar el aviso en la ayuda',
        'criterio':'Ambos símbolos son visibles al comprobar con python3','prueba':'Acceso a la ruta `README.md` o equivalente.'}
 second=dict(first,objetivo='Aclarar el título',alcance='Cambiar el título del inicio')
 single=json.dumps({'version':1,'tareas':[first]},ensure_ascii=False)
+pasted_goal='Modifica el aviso.\n\nCriterio: conserva | y || sin alterarlos.'
 plans={
     'único':single,
     'dos':json.dumps({'version':1,'tareas':[first,second]},ensure_ascii=False),
@@ -32,8 +33,9 @@ def session(folder,term,width):
     (folder/'.git').mkdir()
     (folder/'caso.txt').touch()
     mode='normal'
+    snapshot='base'
     def execute(role,task,model,docs,ui):
-        nonlocal mode
+        nonlocal mode,snapshot
         with (folder/'roles').open('a') as log: print(role,file=log)
         job=ui.jobs[role]
         job.start=time.monotonic()
@@ -51,6 +53,11 @@ def session(folder,term,width):
         assert 'Tarea 1 — Conservar | y ||' in task and 'Aclarar el título' not in task
         assert '"tareas"' not in task and 'TAREA:' not in task
         if role=='obrero' and mode=='falla-obrero': raise SystemExit(17)
+        if role=='obrero' and mode==pasted_goal:
+            assert task.startswith(pasted_goal+'\nPlan de referencia')
+            (folder/'objetivo-preservado').touch()
+            return 'Terminado sin editar'
+        if role=='obrero': snapshot+=' editado'
         if role=='test': return '{"runner":"doctest","archivo":"caso.txt"}'
         if role=='revisar' and mode=='dos':
             assert task.startswith('La comprobación ya se ejecutó y superó')
@@ -83,7 +90,7 @@ def session(folder,term,width):
                git=lambda _root,*a: str(folder) if 'rev-parse' in a else '',
                validate=lambda:None,chosen_docs=lambda:(),ollama_session=lambda _:nullcontext(),
                execute=execute,resources=lambda:(8,0),release=lambda m:None,
-               change_entries=lambda _:[(' M','README.md',None)],tracked_snapshot=lambda:'base',tree_snapshot=lambda:'',review_context=lambda:' M README.md\n+Texto',
+               change_entries=lambda _:[(' M','README.md',None)],tracked_snapshot=lambda:'base',tree_snapshot=lambda:snapshot,review_context=lambda:' M README.md\n+Texto',
                run_test_command=verify)
     # Fuerza fotogramas completos para probar texto visible, incluso cuando
     # ncurses enviaría solo las celdas que cambiaron.
@@ -231,6 +238,15 @@ def check(folder,term,width):
         frame=wait('RESULTADO','SISTEMA','Plan rechazado · No se delegó','Pruebas: sin iniciar','Revisión: sin iniciar')
         assert b'Solo plan.' not in frame and b'Rechazado. La' not in frame
         assert roles()[-1]=='plan'
+        before_paste=roles()
+        os.write(fd,b'\x1b[200~'+('/plan '+pasted_goal).encode()+b'\x1b[201~')
+        send('')
+        wait('Enter Revisar tarea')
+        assert roles()==before_paste+['plan']
+        send('/tarea 1'); wait('[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOD'); wait('[›Aprobar‹]'); send('')
+        wait('Tarea · Fallida','Pruebas: sin iniciar','Revisión: sin iniciar')
+        assert (folder/'objetivo-preservado').exists() and roles()==before_paste+['plan','obrero']
         send('/exit'); wait('\x1b[?1049l')
         _,rc=os.waitpid(pid,0); pid=0
         assert rc==0,rc
