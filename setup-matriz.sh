@@ -349,7 +349,7 @@ except (OSError,ValueError,sp.CalledProcessError) as e: fail(str(e))
 SETUP
 #!/usr/bin/env -S python3 -I
 # Matriz CLI - Planificador
-import fcntl, json, os, re, shlex, shutil, signal, socket, subprocess as sp, sys, tempfile, time
+import fcntl, hashlib, json, os, re, shlex, shutil, signal, socket, subprocess as sp, sys, tempfile, time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -993,6 +993,7 @@ def live_lines(process,ui,role):
         for line in lines: yield line.decode(errors='replace')+'\n'
 
 PLAN_REJECTED='Plan rechazado · No se delegó ninguna tarea'
+APPROVAL_CANCELLED='Aprobación cancelada · Plan conservado'
 
 def confirm(ui,message):
     if ui: return ui.confirm(message)
@@ -1347,6 +1348,8 @@ def run_steps(route,objective,flow,docs,ui,local_only=False):
                 job.source=source
                 ui.stage=role
                 ui.label=f'{AGENTS[role]} · preparando'
+                if ui.execution_state and role in ('test','revisar'):
+                    ui.execution_state='Verificando'
                 ui.draw()
             elif flow: print(f'\n[{role} · {model}]',flush=True)
             if model.startswith('ollama/'):
@@ -1426,7 +1429,8 @@ def run_steps(route,objective,flow,docs,ui,local_only=False):
                 if len(tasks)>1 and '--- ESPECIFICACIÓN ---' in objective:
                     error='Una especificación aprobada no se divide automáticamente. Separa sus objetivos.'
                 if ui:
-                    ui.tasks=[]; ui.tasks_local=local_only; ui.task_cursor=0; ui.tasks_done=set()
+                    ui.tasks=[]; ui.tasks_local=local_only; ui.task_cursor=0; ui.tasks_done=set(); ui.tasks_rejected=set()
+                    ui.tasks_objective=None
                     ui.stage=None
                     ui.plan_raw=summary
                     ui.plan_kind='invalid' if error else 'tasks'
@@ -1456,12 +1460,17 @@ def run_steps(route,objective,flow,docs,ui,local_only=False):
             if ui:
                 if role in ('obrero','test','rapido'): ui.refresh_files()
                 ui.draw()
-                if flow and role=='plan' and (model.startswith('ollama/') or not ui.auto):
+                if flow and role=='plan':
                     if loaded:
                         release(loaded)
                         loaded=None
-                    if not ui.confirm(f'¿Delegar este plan al obrero ({route.get("obrero","")}) y ejecutar pruebas y revisión ({route.get("revisar","")})?',plan=True):
-                        return
+                    ui.plan_decision=ui.confirm('¿Delegar este plan al obrero? Después se harán pruebas y revisión.',plan=True)
+                    if ui.plan_decision is None:
+                        ui.tasks=tasks
+                        ui.tasks_objective=objective
+                        ui.log(APPROVAL_CANCELLED,'decision')
+                    if ui.plan_decision is not True: return
+                    ui.start_task(0)
             else:
                 print(summary,flush=True)
                 if flow and role=='plan':
@@ -1699,7 +1708,9 @@ def perform(action,objective,route,docs,context7,ui,local_only):
         changes=git(worker,'status','--short')[:2000]
         if ui: ui.log(changes)
         else: print(changes)
-        if not confirm(ui,'Hay cambios previos. ¿Continuar sobre ellos sin descartarlos?'): return
+        if not confirm(ui,'Hay cambios previos. ¿Continuar sobre ellos sin descartarlos?'):
+            if ui and ui.execution_state: ui.execution_state='Detenida'
+            return
     if route.get('plan','').startswith('ollama/'):
         if context7:
             sys.exit('El planificador local usa Ollama sin herramientas. Context7 no está disponible para este plan.')
@@ -1710,8 +1721,9 @@ def perform(action,objective,route,docs,context7,ui,local_only):
             if context7: sys.exit('Cancelado sin consultar Context7.')
             docs=()
     if ui:
-        ui.decision=None
+        ui.plan_decision=None
         ui.test_outcome=None
+        ui.test_detail=''
         ui.jobs={role:Meter(role,model) for role,model in route.items()}
         ui.draw()
     needs_local=any(m.startswith('ollama/') for m in route.values())
@@ -1738,6 +1750,10 @@ def perform(action,objective,route,docs,context7,ui,local_only):
             ui.stage=None
             for job in ui.jobs.values():
                 if job.state=='cola': job.state='omitido'
+                elif interruption and job.state in ('activo','esperando'):
+                    job.state='cancelado' if interruption=='Detenido' else 'error'
+                    job.end=time.monotonic()
+                    job.record(interruption)
         if ui and action not in ('plan','explore'):
             ui.finish_flow(interruption)
         elif action not in ('plan','explore'):
@@ -1833,7 +1849,7 @@ COMMANDS={
     '/rapido':('objetivo','Delegar una tarea breve'),
     '/test':('[objetivo]','Ejecutar o añadir pruebas'),
     '/review':('[objetivo]','Revisar los cambios sin editar'),
-    '/auto':('on|off','Cambiar la aprobación del plan'),
+    '/auto':('on|off','Consultar el requisito de aprobación'),
     '/archivos':('','Explorar archivos · F2'),
     '/cambios':('','Inspeccionar cambios de Git · F3'),
     '/ajustes':('','Elegir cómo se asignan los modelos · F4'),
@@ -1848,7 +1864,7 @@ COMMANDS={
     '/panel':('','Mostrar u ocultar el panel lateral'),
     '/contraste':('','Alternar color y alto contraste'),
     '/history':('','Ver el historial de esta sesión'),
-    '/detalle':('','Ver salida original y detalles técnicos del último plan'),
+    '/detalle':('','Ver detalles técnicos del plan o del rechazo de Pruebas'),
     '/clear':('','Borrar el chat y el historial de la sesión'),
     '/help':('[comando]','Ver ayuda y ejemplos: /help ruta'),
     '/exit':('','Salir de Matriz'),
@@ -1865,9 +1881,6 @@ FLOW_SHORTCUTS={'/flujo':'','/local':'--local','/fijo':'--fijo','/externo':'--ex
 ALIASES={'/simular':'/ruta','/agentes':'/agents','/actividad':'/agents','/ayuda':'/help','/salir':'/exit','/quit':'/exit','/files':'/archivos',
          '/changes':'/cambios','/settings':'/ajustes','/contrast':'/contraste',
          '/estado':'/status','/proveedor':'/provider','/revisar':'/review'}
-AUTO_OPTIONS={'/auto off':('','Pedir aprobación del plan'),
-              '/auto on':('','Delegar sin pedir aprobación del plan')}
-
 EXAMPLES={
     '/tarea':'1','/ruta':'corrige el README','/simular':'corrige el README','/plan':'propón cómo validar un formulario',
     '/explore':'quiero organizar mis notas','/seguir':'añade pruebas de errores',
@@ -1878,7 +1891,7 @@ EXAMPLES={
     '/test':'verifica el registro','/review':'revisa el formulario','/auto':'off','/help':'ruta'}
 NOTES={
     '/ruta':'Vista previa: estima qué agentes y modelos usaría según tu tarea, política y memoria. No llama modelos ni cambia archivos. Para ejecutar, escribe la tarea sin /simular.',
-    '/auto':'on omite la aprobación del plan; off la exige. No cambia los modelos ni omite permisos externos.',
+    '/auto':'El flujo siempre pide aprobación explícita antes de delegar.',
     '/ajustes':'En Selección de modelos elige Automática, Solo local, Fija o Plan externo. Después escribe tus tareas sin comando.',
     '/models':'Son los modelos configurados. La selección automática puede cambiarlos para una tarea. Compruébalo antes con /ruta o después con /agents.',
     '/agents':'F5 abre el diagrama del último encargo. ──▶ enviado, ┄┄▷ pendiente, ◇ espera aprobación, × sin traspaso. Usa ←/→ para cambiar de agente, ↑/↓ para leer eventos y Esc para volver.',
@@ -1895,7 +1908,7 @@ NOTES={
 COMMAND_CLASSIFICATION={
     '/plan':'accion','/tarea':'accion','/cambios':'accion',
     '/ajustes':'configuracion','/models':'configuracion','/provider':'configuracion',
-    '/auto':'configuracion','/contraste':'configuracion','/panel':'configuracion',
+    '/contraste':'configuracion','/panel':'configuracion',
     '/usage':'diagnostico','/context':'diagnostico','/resources':'diagnostico',
     '/agents':'diagnostico','/status':'diagnostico','/diff':'diagnostico',
     '/history':'diagnostico','/archivos':'diagnostico','/detalle':'diagnostico',
@@ -1904,14 +1917,14 @@ COMMAND_CLASSIFICATION={
     '/seguir':'compatibilidad','/context7':'compatibilidad','/obrero':'compatibilidad',
     '/rapido':'compatibilidad','/test':'compatibilidad','/review':'compatibilidad',
     '/explore':'compatibilidad','/spec':'compatibilidad','/flujo':'compatibilidad',
-    '/local':'compatibilidad','/fijo':'compatibilidad','/externo':'compatibilidad',
+    '/local':'compatibilidad','/fijo':'compatibilidad','/externo':'compatibilidad','/auto':'compatibilidad',
 }
 CATEGORY_TITLES={'accion':'ACCIONES PRINCIPALES','configuracion':'CONFIGURACIÓN Y AJUSTES',
                  'diagnostico':'DIAGNÓSTICO','ayuda':'AYUDA','compatibilidad':'COMPATIBILIDAD Y COMANDOS AVANZADOS'}
 # Cinco acciones visibles; la disponibilidad se decide por contexto de la tarea.
 PRIMARY_ACTIONS=(
     ('crear','Crear plan','Escribe el objetivo y pulsa Enter; Matriz propone un plan sin editar archivos.','Enter'),
-    ('aprobar','Aprobar/Rechazar','Pide confirmación; aprueba con s + Enter o rechaza con Enter.','s/Enter'),
+    ('aprobar','Aprobar/Rechazar','Elige con ← →, confirma con Enter o vuelve con Esc.','← →'),
     ('ejecutar','Revisar tarea','Lee la ficha y decide si apruebas su ejecución.','Enter'),
     ('revisar','Revisar','Abre cambios, diff y evidencia para inspeccionar antes de integrar.','F3'),
     ('detener','Detener','Cancela la ejecución o la espera en curso sin dejar procesos activos.','Ctrl+C'),
@@ -1922,7 +1935,6 @@ SECONDARY_GROUPS={
         ('@config:ajustes','','Modelos por rol, modo local/externo, SDD y MCP · F4'),
         ('@config:models','','Ver los modelos asignados a cada rol'),
         ('@config:provider','','Elegir proveedor externo del Planificador (modo híbrido)'),
-        ('@config:auto','','Alternar aprobación del plan (/auto on/off, solo TUI)'),
         ('@config:contraste','','Alternar color y alto contraste'),
         ('@config:panel','','Mostrar u ocultar el panel lateral'),
     ],
@@ -1951,7 +1963,7 @@ ENTRY_LABELS={'@accion:crear':'Crear plan','@accion:aprobar':'Aprobar/Rechazar',
               '@accion:ejecutar':'Revisar tarea','@accion:revisar':'Revisar','@accion:detener':'Detener',
               '@grupo:configuracion':'Configuración','@grupo:diagnostico':'Diagnóstico','@grupo:ayuda':'Ayuda',
               '@config:ajustes':'Ajustes','@config:models':'Modelos','@config:provider':'Proveedor',
-              '@config:auto':'Aprobación del plan','@config:contraste':'Contraste','@config:panel':'Panel lateral',
+              '@config:contraste':'Contraste','@config:panel':'Panel lateral',
               '@diag:usage':'Métricas','@diag:resources':'Recursos','@diag:agents':'Actividad',
               '@diag:status':'Estado','@diag:diff':'Diff','@diag:archivos':'Archivos','@diag:history':'Historial',
               '@diag:plan':'Detalle del plan',
@@ -2003,11 +2015,9 @@ def suggestions(buf,sdd=False,context=None):
                         ('@grupo:ayuda','','Guía rápida, atajos y lista completa de comandos')])
         return entries
     if not buf.startswith('/') or buf in FLOW_SHORTCUTS: return None
-    if buf.startswith('/auto '): pool=AUTO_OPTIONS
-    elif ' ' in buf: return None
-    else:
-        pool=commands_for(sdd)
-        pool={**pool,**{k:commands_for(sdd)[v] for k,v in ALIASES.items() if v in commands_for(sdd)}}
+    if ' ' in buf: return None
+    pool=commands_for(sdd)
+    pool={**pool,**{k:pool[v] for k,v in ALIASES.items() if v in pool}}
     matches=[(name,*info) for name,info in pool.items() if name.startswith(buf)]
     preferred=['/plan','/tarea','/cambios','/ajustes','/models','/provider','/usage','/help']
     rank={name:i for i,name in enumerate(preferred)}
@@ -2017,7 +2027,7 @@ def quick_help(enabled=False):
     rows=['CÓMO USAR MATRIZ',
           'Escribe el objetivo y pulsa Enter: Crear plan. Después aprueba o rechaza.',
           'Pulsa / para ver solo las acciones válidas ahora · ? esta guía · Ctrl+C Detener.',
-          'Aprobar/Rechazar: s + Enter aprueba · Enter rechaza una confirmación.',
+          'Aprobar/Rechazar: ← → elige · Enter confirma · Esc vuelve.',
           'Revisar tarea · Usa [ ] para elegir y Enter para abrir la ficha.',
           'F6 muestra u oculta las etapas. F5 abre eventos, modelos y métricas.',
           'Arrastra el ratón para marcar la selección en tu terminal y copia con su atajo, normalmente Ctrl+Shift+C.',
@@ -2064,12 +2074,11 @@ def help_text(enabled=False):
         if name in SDD_COMMANDS and not enabled: line+=' [SDD desactivado: actívalo en F4]'
         rows.append(line)
     rows.extend(['', 'Duplicados: /usage y /context comparten función; /simular es alias de /ruta.',
-                 'Opciones: /auto on · /auto off (solo omiten la aprobación del plan en la TUI)',
                  'Alias compatibles: '+', '.join(f'{k}→{v}' for k,v in ALIASES.items()),
                  'Cada alias hereda la categoría de su comando; no se duplica como acción principal.',
                  '', 'ATAJOS: / acciones · ? guía rápida · ↑↓ historial · F2 Archivos · F3 Revisar',
                  'F4 Ajustes · F5 Actividad · Ctrl+C Detener · Ctrl+D salir con línea vacía',
-                 'SEGURIDAD: aprobación del plan y del proveedor externo; /auto no omite permisos externos.',
+                 'SEGURIDAD: aprobación explícita del plan y permiso independiente para el proveedor externo.',
                  'bubblewrap obligatorio; red compartida (localhost no aislado). Revisa el diff antes de integrar.'])
     if not enabled: rows.append('SDD desactivado: /explore y /spec siguen documentados arriba; actívalo en F4.')
     return '\n'.join(rows)
@@ -2136,8 +2145,11 @@ def interactive():
             self.stage=None
             self.objective=''
             self.result_title=None
-            self.decision=None
+            self.plan_decision=None
+            self.execution_state=None
             self.confirm_message=''
+            self.confirm_plan=False
+            self.confirm_choice=None
             self.base=root
             self.folder=Path('.')
             self.indices={'files':0,'changes':0}
@@ -2146,11 +2158,14 @@ def interactive():
             self.jobs={}
             self.tasks=[]
             self.tasks_local=False
+            self.tasks_objective=None
             self.task_cursor=0
             self.tasks_done=set()
+            self.tasks_rejected=set()
             self.plan_kind=''
             self.plan_raw=''
             self.plan_technical=''
+            self.test_detail=''
             self.evidence=''
             self.test_outcome=None
             self.menu_group=None
@@ -2162,7 +2177,6 @@ def interactive():
             self.rows=deque(maxlen=450)
             self.history=deque(maxlen=60)
             self.last=''
-            self.auto=False
             self.offset=0
             self.label='Listo'
             self.colored=c.has_colors() and 'NO_COLOR' not in os.environ
@@ -2441,6 +2455,22 @@ def interactive():
         def handoff(self,job):
             self.stage=job.role
             self.label=f'{names[job.role]} · en curso'
+            if self.execution_state and job.role=='obrero': self.execution_state='Ejecutando'
+
+        def start_task(self,index):
+            self.execution_task=index+1
+            self.execution_state='En espera'
+            self.stage='obrero'
+            self.label='Obrero · en espera'
+            self.draw()
+
+        def verifier_started(self):
+            job=self.jobs['test']
+            job.state='activo'
+            job.last_event=time.monotonic()
+            job.record('Comprobación iniciada')
+            self.label='Verificador · Ejecutando prueba'
+            self.draw()
 
         def monitor_index(self):
             if self.monitor!=-1: return self.monitor
@@ -2468,7 +2498,7 @@ def interactive():
             title='Actividad · '+names[job.role]+f'  {index+1}/{len(jobs)}'
             if self.monitor==-1 and job.state=='activo': title+='  ·  EN VIVO'
             page,w=self.modal(title,'Ctrl+C Detener · ←→ agente · ↑↓ eventos · Esc volver · f seguir al activo')
-            graph=self.diagram(2,w,page-6,selected=index)
+            graph=self.diagram(2,w,page-6,selected=index,approval=self.confirming and self.confirm_plan)
             if graph:
                 self.put(2+graph,1,'─'*max(0,w-3),self.attrs['muted'])
                 graph+=1; page-=graph
@@ -2483,7 +2513,7 @@ def interactive():
                 add(f'Pasos: {job.calls} · Coste: {job.money()} · '+job.resource_line(),'muted')
                 if job.state=='activo':
                     delay=job.silence()
-                    add(f'{delay}s sin eventos de OpenCode'+(' · Ctrl+C para cancelar' if delay>=120 else ''),'error' if delay>=120 else 'muted')
+                    add(f'{delay}s sin eventos'+(' · Ctrl+C para cancelar' if delay>=120 else ''),'error' if delay>=120 else 'muted')
             else: add('En espera de su turno.' if job.state=='cola' else 'No se inició este agente.')
             headers=len(rows)
             if job.start is not None and not job.activity: add('Esperando eventos de OpenCode…','muted')
@@ -2500,7 +2530,7 @@ def interactive():
             for y,(line,style) in enumerate(visible,2+graph): self.put(y,2,line,self.attrs.get(style,0))
             self.scr.refresh()
 
-        def tick(self,meter):
+        def tick(self,meter,label=None):
             self.scr.nodelay(True)
             try:
                 try: key=self.key()
@@ -2513,7 +2543,7 @@ def interactive():
             finally: self.scr.nodelay(False)
             delay=meter.silence()
             status=f'{delay}s sin respuesta' if delay>=120 else 'en curso'
-            self.label=f'{names[meter.role]} · {status}'
+            self.label=label or f'{names[meter.role]} · {status}'
             self.draw()
 
         def toggle_stages(self,key):
@@ -2598,19 +2628,20 @@ def interactive():
             tests=jobs.get('test')
             review=jobs.get('revisar')
             errors=any(job.state in ('error','cancelado') for job in jobs.values())
-            completed=review and review.state=='listo' and self.evidence and not errors and not interruption
-            pending=bool(self.pending_tasks()) and all(job.start is None for job in jobs.values() if job.role!='plan')
+            completed=review and review.state=='listo' and self.test_outcome=='verificadas' and not errors and not interruption
             if interruption or errors:
                 self.result_title=interruption or 'Flujo interrumpido'
-            elif self.decision is False:
+            elif self.plan_decision is False:
                 self.result_title=PLAN_REJECTED
             elif completed:
                 self.result_title='Flujo completo'
-            elif pending:
-                self.result_title='Plan listo para elegir'
+            elif not self.execution_state and self.pending_tasks():
                 return
             else:
                 self.result_title='Flujo incompleto'
+            if self.execution_state:
+                self.execution_state=('Completada' if completed else
+                                      'Detenida' if interruption=='Detenido' else 'Fallida')
             count=sum(entry[0]==worker for entry in self.entries['changes'])
             tests_status=self.test_outcome or ('sin verificar' if tests and tests.state not in ('cola','omitido') else 'sin iniciar')
             review_status='terminada' if review and review.state=='listo' else ('interrumpida' if review and review.state not in ('cola','omitido') else 'sin iniciar')
@@ -2618,7 +2649,9 @@ def interactive():
                      f'\nPruebas: {tests_status}\nRevisión: {review_status}','result')
 
         def log(self,msg,tag=''):
-            voice={'plan':'PLANIFICADOR','result':'SISTEMA','decision':'SISTEMA','error':'SISTEMA'}.get(tag)
+            voice={'plan':'PLANIFICADOR','worker':'OBRERO',
+                   'verifier':'VERIFICADOR',
+                   'result':'SISTEMA','decision':'SISTEMA','error':'SISTEMA'}.get(tag)
             if self.rows and (voice or tag in ('role','user')): self.rows.append([])
             if voice: self.rows.append([(voice,'heading')])
             if tag=='markdown': lines=markdown_rows(msg)
@@ -2644,7 +2677,7 @@ def interactive():
             return {'confirming':confirming,'answering':answering,'running':running,'tasks':tasks,'review':review}
 
         def pending_tasks(self):
-            return [i for i in range(len(self.tasks)) if i not in self.tasks_done]
+            return [i for i in range(len(self.tasks)) if i not in self.tasks_done and i not in self.tasks_rejected]
 
         def selected_task(self):
             pending=self.pending_tasks()
@@ -2666,12 +2699,13 @@ def interactive():
                 raise KeyboardInterrupt
 
         def heading(self,confirm,answer):
+            if confirm and self.stage=='test': return 'VERIFICADOR · AUTORIZACIÓN'
             if confirm: return 'SISTEMA · PENDIENTE DE APROBACIÓN'
             if answer: return 'OBJETIVO · Aclaración'
             if self.stage is not None:
                 return {'plan':'SISTEMA · PLAN','test':'SISTEMA · PRUEBAS','revisar':'SISTEMA · REVISIÓN',
                         'explore':'OBJETIVO'}.get(self.stage,'SISTEMA · EJECUCIÓN')
-            if self.result_title and self.result_title!='Plan listo para elegir': return 'RESULTADO'
+            if self.result_title: return 'RESULTADO'
             if self.pending_tasks() or self.plan_kind=='invalid': return 'PLAN'
             return 'OBJETIVO'
 
@@ -2714,6 +2748,8 @@ def interactive():
             w=full-side
             def put(y,x,text,attr=0): self.put(y,x,text,attr,w-x-1)
             prompt=h-3
+            stacked=confirm and self.confirm_plan and w<29
+            if stacked: prompt-=1
             if not compact:
                 put(0,1,self.heading(confirm,answer),self.attrs['heading'])
                 top=1
@@ -2726,21 +2762,25 @@ def interactive():
                                 value=fit(value,w-6-col)+'…'
                             put(top,2+col,value,self.attrs[style])
                         if h>=14: top+=1
-                if self.stage and not confirm:
+                if self.execution_state:
+                    put(top,1,f'Tarea · {self.execution_state} · Ficha {self.execution_task}',self.attrs['strong'])
+                    top+=1
+                if self.stage and not confirm and top<prompt-1:
                     put(top,1,self.label,self.attrs['role'])
                     top+=1
-                if self.jobs and h>=11:
+                if self.jobs and h>=11 and top<prompt-1:
                     toggle='F6 Ocultar etapas' if self.stages_visible else 'F6 Mostrar etapas'
                     put(top,1,toggle+' · F5 Actividad',self.attrs['muted'])
                     top+=1
-                top+=self.board(put,w,top,prompt-1-top-(6 if confirm else 0))
+                message_rows=list(wrap_spans([(self.confirm_message,'error')],w-4)) if confirm else []
+                reserved=len(message_rows)+int(confirm and self.confirm_plan)
+                top+=self.board(put,w,top,prompt-1-top-reserved)
                 if confirm:
-                    for row in wrap_spans([(self.confirm_message,'error')],w-4):
-                        if top>=prompt-1: break
+                    self.confirm_visible=reserved<=prompt-1-top
+                    for row in message_rows[:max(0,prompt-1-top)]:
                         for col,value,style in row: put(top,2+col,value,self.attrs[style])
                         top+=1
-                    else: self.confirm_visible=True
-                space=max(1,prompt-1-top)
+                space=max(0,prompt-1-top)
                 count=0
                 if options is not None:
                     count=min(len(options) or 1,7,max(1,space//2))
@@ -2759,7 +2799,14 @@ def interactive():
                 for y,row in enumerate(self.body[max(0,end-space):end],top):
                     for col,value,style in row: put(y,2+col,value,self.attrs.get(style,0))
                 status=''
-                if confirm:
+                if confirm and self.confirm_plan:
+                    approve='[›Aprobar‹]' if self.confirm_choice is True else '[ Aprobar ]'
+                    reject='[›Rechazar‹]' if self.confirm_choice is False else '[ Rechazar ]'
+                    put(prompt,2,approve if stacked else approve+'   '+reject,self.attrs['heading'])
+                    if stacked: put(prompt+1,2,reject,self.attrs['heading'])
+                    hint='← → Elegir · Enter Confirmar · Esc Volver'
+                    if w<44: hint='← → · Enter · Esc'
+                elif confirm:
                     hint='s + Enter Aprobar · Enter Rechazar'
                 elif answer:
                     hint='Enter responder · Esc pausar'
@@ -2787,6 +2834,7 @@ def interactive():
                     elif w>=37: hint='↑↓ Tab Enter Esc · Ctrl+C Detener'
                     else: hint='Esc · Ctrl+C Detener'
                 if offset: status=f'↑ {offset} líneas · Fin: volver'
+                if confirm and not self.confirm_visible: hint='Amplía para confirmar'
                 if self.pane:
                     hint=('Ctrl+C Detener · Enter abrir · d diff · e editar' if w<60 else
                           'Enter abrir · d diff · e editar · r refrescar · Esc chat · Ctrl+C Detener')
@@ -2795,10 +2843,10 @@ def interactive():
                 secondary='[ ] Elegir tarea' if len(self.pending_tasks())>1 and editing and not (confirm or answer) and options is None else ''
                 if editing and not (confirm or answer) and options is None and self.pending_tasks() and self.review_ready():
                     secondary=(secondary+' · ' if secondary else '')+'F3 Revisar cambios'
-                if confirm or answer: secondary='Ctrl+C Detener'
+                if (confirm or answer) and not stacked: secondary='Ctrl+C Detener'
                 if secondary: put(prompt+1,2,secondary,self.attrs['muted'])
                 put(h-1,2,hint,self.attrs['muted'])
-                if not self.pane:
+                if not self.pane and not (confirm and self.confirm_plan):
                     put(prompt,2,'›' if editing else '·',self.attrs['user'])
                     left=buf[:pos]
                     if width(left)>w-7:
@@ -2818,8 +2866,8 @@ def interactive():
                 else:
                     put(prompt,1,'Tab cambiar panel · carpeta principal' if worker==root else 'Tab cambiar panel · w principal/obrero · ← subir' if self.pane=='files' else 'Tab archivos · O obrero · P principal',c.A_BOLD)
             try:
-                c.curs_set(1 if editing and not self.pane else 0)
-                if editing and not self.pane: self.scr.move(prompt,4+width(left))
+                c.curs_set(1 if editing and not self.pane and not (confirm and self.confirm_plan) else 0)
+                if editing and not self.pane and not (confirm and self.confirm_plan): self.scr.move(prompt,4+width(left))
             except c.error: pass
             self.scr.refresh()
 
@@ -2843,8 +2891,18 @@ def interactive():
                 self.draw(buf,pos,True,options,selected,confirm,answer)
                 key=self.key()
                 if self.toggle_stages(key): continue
-                if not confirm and self.monitor_key(key): continue
+                if self.monitor_key(key): continue
                 if key==c.KEY_RESIZE: continue
+                if confirm and self.confirm_plan:
+                    if key in (c.KEY_LEFT,c.KEY_RIGHT):
+                        if self.confirm_visible: self.confirm_choice=key==c.KEY_LEFT
+                        continue
+                    if key in ('\x1b','\x04'): return None
+                    if key in enter:
+                        if self.confirm_choice is not None and self.confirm_visible:
+                            return self.confirm_choice
+                        continue
+                    if key not in (c.KEY_PPAGE,c.KEY_NPAGE,c.KEY_UP,c.KEY_DOWN,c.KEY_END): continue
                 if self.menu_group is not None and isinstance(key,str) and key.isprintable() and key!='\t':
                     self.menu_group=None; dismissed=True; options=None
                 if options is not None:
@@ -2878,9 +2936,6 @@ def interactive():
                             if cmd=='@ayuda:comandos':
                                 self.menu_group=None; dismissed=True; buf=''; pos=0; selected=0
                                 self.log(help_text(self.sdd)); continue
-                            if cmd=='@config:auto':
-                                self.menu_group=None; dismissed=True; buf=''; pos=0; selected=0
-                                self.command('/auto '+('off' if self.auto else 'on')); continue
                             if cmd in GROUP_COMMANDS:
                                 self.menu_group=None; dismissed=True; buf=''; pos=0; selected=0
                                 self.command(GROUP_COMMANDS[cmd]); continue
@@ -2944,13 +2999,17 @@ def interactive():
             self.confirm_message=message
             self.offset=0
             c.flushinp()
-            try: ok=self.read(True).lower() in ('s','sí','si')
+            self.confirm_plan=plan
+            self.confirm_choice=None
+            try:
+                answer=self.read(True)
+                ok=answer if plan else answer.lower() in ('s','sí','si')
             finally:
                 self.confirming=False
                 self.confirm_message=''
-            self.decision=ok
-            if ok or not plan:
-                self.log('Aprobado' if ok else 'Rechazado','decision')
+                self.confirm_plan=False
+                self.confirm_choice=None
+                c.flushinp()
             return ok
 
         def show_tasks(self):
@@ -2964,22 +3023,33 @@ def interactive():
                 return self.log('Número no válido. Usa /tarea para ver la lista.','error')
             index=int(arg)-1
             if index in self.tasks_done: return self.log('Esta tarea ya se completó.')
+            if index in self.tasks_rejected: return self.log('Esta tarea fue rechazada.')
             self.task_cursor=index
+            self.execution_state=None
+            self.result_title=None
             card=task_card(self.tasks[index],index+1)
             self.log(card,'plan')
-            if not self.confirm('¿Aprobar y ejecutar solo esta tarea sin volver a planificar?',plan=True):
-                self.log(PLAN_REJECTED,'decision')
-                return
+            decision=self.confirm('¿Aprobar y ejecutar solo esta tarea sin volver a planificar?',plan=True)
+            if decision is None: return self.log(APPROVAL_CANCELLED,'decision')
+            if decision is False:
+                self.tasks_rejected.add(index)
+                self.task_cursor=self.selected_task() or 0
+                return self.log(f'Tarea {index+1} rechazada · No se delegó','decision')
             self.evidence=''
-            self.result_title=None
             goal=task_reference(card)
+            if self.tasks_objective:
+                goal=self.tasks_objective+'\nPlan de referencia (no reemplaza el objetivo):\n'+goal
             if self.sdd: goal='SDD: relaciona el criterio de aceptación y el resultado con AC-01.\n'+goal
             self.last=goal
-            result=dispatch(['flujo']+(['--local'] if self.tasks_local else [])+['--',goal],self,approved_task=True)
-            if result is not None:
-                self.tasks_done.add(index)
-                self.task_cursor=self.selected_task() or 0
-            return result
+            self.start_task(index)
+            try:
+                return dispatch(['flujo']+(['--local'] if self.tasks_local else [])+['--',goal],self,approved_task=True)
+            finally:
+                if self.execution_state=='Completada':
+                    self.tasks_done.add(index)
+                    self.task_cursor=self.selected_task() or 0
+                elif self.execution_state in ('En espera','Ejecutando','Verificando'):
+                    self.execution_state='Fallida'
 
         def command(self,line):
             name,_,arg=line.partition(' ')
@@ -2987,13 +3057,17 @@ def interactive():
             arg=arg.strip()
             if not name.startswith('/'): name,arg='/flujo',line
             if name=='/tarea': return self.select_task(arg)
-            if name in ('/plan','/spec','/context7','/seguir','/clear',*FLOW_SHORTCUTS): self.tasks.clear(); self.task_cursor=0; self.tasks_done=set()
+            if name in ('/plan','/spec','/context7','/seguir','/clear',*FLOW_SHORTCUTS) or (name=='/flujo' and arg):
+                self.tasks.clear(); self.task_cursor=0; self.tasks_done=set(); self.tasks_rejected=set()
+                self.tasks_objective=None
             if name=='/clear':
-                self.objective=''; self.stage=None; self.result_title=None
+                self.objective=''; self.stage=None; self.result_title=None; self.execution_state=None
                 self.rows.clear(); self.cache_width=None; self.history.clear(); self.jobs.clear(); self.last=''; self.evidence=''
-                self.plan_kind=''; self.plan_raw=''; self.plan_technical=''
+                self.plan_kind=''; self.plan_raw=''; self.plan_technical=''; self.test_detail=''
                 return
             if name=='/detalle':
+                if self.test_detail:
+                    return self.text_view('Detalle técnico de Pruebas',self.test_detail)
                 if not (self.plan_raw or self.plan_technical):
                     return self.log('Sin detalle del plan todavía. Usa /plan con un objetivo.','error')
                 body=[]
@@ -3023,9 +3097,7 @@ def interactive():
                 return self.log('— = sin dato. ↑/↓ tokens de entrada/salida; la memoria del alias puede ser compartida.','muted')
             if name=='/history': return self.log('\n'.join(self.history) or 'Sin historial.')
             if name=='/auto':
-                if arg not in ('on','off'): return self.log('Uso: /auto on o /auto off')
-                self.auto=arg=='on'
-                return self.log('Delegación automática. Se mantienen los permisos externos.' if self.auto else 'Se pedirá aprobación del plan.')
+                return self.log('El flujo exige aprobación explícita.','decision')
             if name=='/models': return self.log('\n'.join(f'{k}: {v}' for k,v in roles.items()))
             if name=='/provider':
                 if profile['mode']!='hibrido': return self.log('El selector requiere modo híbrido.')
@@ -3039,6 +3111,7 @@ def interactive():
             if name in SDD_COMMANDS and not self.sdd: return self.log(command_help(name,self.sdd),'error')
             if name=='/spec':
                 if not arg: return self.log('Uso: /spec ruta/relativa.md','error')
+                self.execution_state=None
                 return dispatch(['flujo','--spec',arg],self)
             overrides={**FLOW_SHORTCUTS,'/context7':'--context7'}
             action='flujo' if name in overrides else {'/review':'revisar','/seguir':'flujo'}.get(name,name[1:])
@@ -3057,6 +3130,7 @@ def interactive():
                 self.plan_kind=''
                 self.evidence=''
                 self.result_title=None
+                self.execution_state=None
             self.label='Preparando · '+action
             self.draw()
             dispatch([action]+([overrides[name]] if overrides.get(name) else [])+['--',arg],self)
@@ -3077,8 +3151,11 @@ def interactive():
                     self.stage=None
                     c.flushinp()  # Descarta la lectura interrumpida y cualquier confirmación pendiente.
                     self.log('Cancelado. /status muestra los cambios que queden.','error')
-                except (OSError,sp.SubprocessError,SystemExit,EOFError,ValueError) as exc:
-                    if isinstance(exc,SystemExit) and exc.code==128+signal.SIGTERM: raise
+                except SystemExit as exc:
+                    if exc.code==128+signal.SIGTERM: raise
+                    self.stage=None
+                    if isinstance(exc.code,str): self.log(exc.code,'error')
+                except (OSError,sp.SubprocessError,EOFError,ValueError) as exc:
                     self.stage=None
                     self.log(str(exc) or 'Operación cancelada.','error')
     try: c.wrapper(lambda screen: Console(screen).loop())

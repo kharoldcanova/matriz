@@ -26,7 +26,7 @@ class Controls(unittest.TestCase):
         shortcuts=[row[3] for row in app['PRIMARY_ACTIONS']]
         self.assertEqual(keys,['crear','aprobar','ejecutar','revisar','detener'])
         self.assertEqual(labels,['Crear plan','Aprobar/Rechazar','Revisar tarea','Revisar','Detener'])
-        self.assertEqual(shortcuts,['Enter','s/Enter','Enter','F3','Ctrl+C'])
+        self.assertEqual(shortcuts,['Enter','← →','Enter','F3','Ctrl+C'])
         for _,_,description,_ in app['PRIMARY_ACTIONS']:
             self.assertTrue(description.strip())
 
@@ -40,7 +40,7 @@ class Controls(unittest.TestCase):
         self.assertIn('@config:ajustes',config)
         self.assertIn('@config:models',config)
         self.assertIn('@config:provider',config)
-        self.assertIn('@config:auto',config)
+        self.assertNotIn('@config:auto',config)
         diag=[row[0] for row in app['group_options']('diagnostico')]
         self.assertIn('@diag:usage',diag)
         self.assertIn('@diag:resources',diag)
@@ -51,7 +51,7 @@ class Controls(unittest.TestCase):
                 self.assertTrue(cmd.startswith('@') and desc.strip())
                 self.assertIn(cmd,app['ENTRY_LABELS'])
                 self.assertEqual(arg,'')
-                if cmd not in ('@config:auto','@ayuda:rapida','@ayuda:comandos'):
+                if cmd not in ('@ayuda:rapida','@ayuda:comandos'):
                     self.assertIn(app['GROUP_COMMANDS'][cmd],app['COMMANDS'])
 
     def test_availability_by_context(self):
@@ -88,15 +88,15 @@ class Controls(unittest.TestCase):
             self.assertFalse((set(app['COMMANDS'])|set(app['ALIASES']))
                              & {cmd for cmd,_,_ in entries})
 
-    def test_prefix_aliases_and_auto_options_stay_compatible(self):
+    def test_prefix_aliases_and_retired_auto_command_stay_compatible(self):
         for name in (*app['COMMANDS'],*app['ALIASES'],*app['SDD_COMMANDS']):
             if name in app['SDD_COMMANDS']:
                 self.assertEqual(app['suggestions'](name,True)[0][0],name)
             else:
                 self.assertEqual(app['suggestions'](name)[0][0],name)
         self.assertEqual([row[0] for row in app['suggestions']('/mo')],['/models'])
-        self.assertEqual([row[0] for row in app['suggestions']('/auto ')],
-                         ['/auto off','/auto on'])
+        self.assertIsNone(app['suggestions']('/auto '))
+        self.assertIn('aprobación explícita',app['command_help']('auto'))
         self.assertEqual(app['suggestions']('/ru')[0][0],'/ruta')
         self.assertEqual(app['suggestions']('/simular')[0][0],'/simular')
         self.assertEqual(app['suggestions']('/inexistente'),[])
