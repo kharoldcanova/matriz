@@ -60,7 +60,8 @@ def session(folder,term,width):
                 time.sleep(.02)
         return 'Resultado simulado'
 
-    def verify(proposal,approval,ui):
+    def verify(approval,ui):
+        assert approval.cwd==Path('/matriz-prueba') and approval.manifest.is_file()
         ui.verifier_started()
         (folder/'verificacion').touch()
         if mode=='dos':
@@ -71,6 +72,9 @@ def session(folder,term,width):
 
     real_run=app['sp'].run
     def subprocess_run(args,**kw):
+        if args[0]=='/usr/bin/git':
+            assert args[1:]==['--literal-pathspecs','ls-files','--stage','-z','--','caso.txt']
+            return SimpleNamespace(returncode=0,stdout=b'100644 0000000000000000000000000000000000000000 0\tcaso.txt\0')
         assert args[0]=='ollama',args
         assert args[1]=='show'
         return SimpleNamespace(returncode=int((folder/'sin-modelo').exists()),stdout='num_ctx 65536')
@@ -143,6 +147,9 @@ def check(folder,term,width):
         send('/auto on'); wait('aprobación explícita')
         send('/plan único')
         wait('PLANIFICADOR','Tarea 1 — Conservar | y ||','Enter Revisar tarea')
+        send('/flujo'); wait('Preferencia del proyecto','Enter Revisar tarea')
+        send('/tarea 1'); wait('solo esta tarea','[ Aprobar ]')
+        os.write(fd,b'\x1b'); wait('Plan conservado')
         (folder/'sin-modelo').touch()
         send('objetivo sin modelo'); wait('Falta ','ollama/matriz-qwen35-4b:64k')
         assert roles()==['plan']*2
@@ -183,7 +190,7 @@ def check(folder,term,width):
         send('/tarea 1'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','[ Aprobar ]','[ Rechazar ]')
         time.sleep(.05); os.write(fd,b'\x1bOD'); wait('[›Aprobar‹]')
         os.write(fd,b'\r\r\r')
-        wait('Tarea · En espera','Tarea · Ejecutando','Tarea · Verificando','Autorizar prueba')
+        wait('Tarea · En espera','Tarea · Ejecutando','Tarea · Verificando','Autorizar prueba','SHA-256','Manifiesto')
         assert roles()==['plan']*7+['obrero','test']
         assert not (folder/'verificacion').exists()
         time.sleep(.05); send('s'); wait('Verificador · Ejecutando prueba')

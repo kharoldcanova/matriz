@@ -59,6 +59,22 @@ class Ollama(BaseHTTPRequestHandler):
    self.end_headers()
    return
   assert self.path=='/api/chat' and not data['stream'] and 'tools' not in data
+  if data['format']['required']==['runner','archivo']:
+   schema=data['format']
+   assert not schema['additionalProperties']
+   assert schema['properties']['runner']['enum']==['unittest','doctest','pytest']
+   assert schema['properties']['archivo']['maxLength']==200
+   assert data['options']['num_ctx']==1024*int(data['model'].rsplit(':',1)[1][:-1])
+   inspection=data['messages'][-1]['content'].strip()
+   assert inspection in ('doctest prueba_doctest.txt','doctest prueba_doctest.txt (JSON-ROTO)')
+   content=json.dumps({'runner':'doctest','archivo':'prueba_doctest.txt'})
+   if 'JSON-ROTO' in inspection:
+    content+=' SALIDA-PRIVADA-SIMULADA'
+   body=json.dumps({'done':True,'done_reason':'stop','message':{'content':content}}).encode()
+   self.send_response(200)
+   self.end_headers()
+   self.wfile.write(body)
+   return
   tasks=data['format']['properties']['tareas']
   assert tasks['maxItems']==12 and not tasks['items']['additionalProperties']
   assert tasks['items']['required']==['objetivo','alcance','criterio','prueba']
@@ -176,12 +192,18 @@ if 'ITERATIVO-TUI' in args[-1] and role=='explore':
  print(json.dumps({'type':'step_finish','part':{'cost':0,'tokens':{'input':120,'output':20}}}),flush=True)
  print(json.dumps({'type':'text','part':{'text':answer}}),flush=True)
  sys.exit(0)
+if role=='obrero' and 'EVIDENCIA-WORKTREE' in args[-1]:
+ with open('calc.py','w') as f: f.write('return_value = 5\n')
+ print(json.dumps({'type':'tool_use','part':{'tool':'shell','state':{'status':'completed',
+  'input':{'command':'TOKEN=no-publicar'},'output':'no-publicar','metadata':{'exit':0}}}}))
 if args[args.index('--agent')+1]=='build':
- try: open('nuevo.txt','w').write('>>> 2 + 2\n'+('5' if 'TEST-ROJA' in args[-1] else '4')+'\n')
+ try: open('nuevo.txt','w').write('>>> 2 + 2\n4\n')
  except OSError: pass  # Pruebas va con el workspace en solo lectura (sandbox).
+if role=='obrero' and 'TEST-ROJA' in args[-1]:
+ with open('prueba_doctest.txt','w') as f: f.write('>>> 2 + 2\n5\n')
 print(json.dumps({'type':'step_finish','part':{'cost':0.02,'tokens':{'input':2200,'output':42,'cache':{'read':300}}}}))
 if role=='test':
- verdict='COMANDO: python3 -I -m doctest -v nuevo.txt'
+ verdict='doctest prueba_doctest.txt'+(' (JSON-ROTO)' if 'JSON-ROTO' in args[-1] else '')
  print(json.dumps({'type':'text','part':{'text':verdict}}))
 else:
  text='\n'.join(map(str,range(25)))
@@ -240,6 +262,11 @@ echo 'mis reglas' >>AGENTS.md
 grep -q '^\*.local$' .gitignore
 [[ $(python3 -c 'import json; print(json.load(open(".matriz/perfil.json"))["sdd"])') == True ]]
 grep -q 'mis reglas' AGENTS.md
+printf 'return_value = -1\n' >"../$repo-worker/calc.py"
+printf '>>> 2 + 2\n4\n' >"../$repo-worker/prueba_doctest.txt"
+git -C "../$repo-worker" add calc.py prueba_doctest.txt
+git -C "../$repo-worker" -c user.name=Test -c user.email=test@example.org commit -qm 'test: base de la calculadora'
+git merge --ff-only matriz/worker
 touch ../bad-context
 if .matriz/matriz flujo 'no iniciar con alias incorrecto'; then exit 1; fi
 rm ../bad-context
@@ -251,12 +278,31 @@ if .matriz/matriz flujo 'ocupado'; then exit 1; fi
 if .matriz/matriz plan --context7 'cancelar' <<<'n'; then exit 1; fi
 [[ ! -e ../fake-logs/docs && $(wc -l <../fake-logs/runs) == 4 ]]
 rm -- "../$repo-worker/nuevo.txt"
+.matriz/matriz flujo 'EVIDENCIA-WORKTREE' <<<$'s\ns' >../evidencia
+grep -Fq "Cambio comprobado · Worktree del Obrero: $d/$repo-worker" ../evidencia
+grep -Fq '+return_value = 5' ../evidencia
+grep -Fxq 'return_value = -1' calc.py
+grep -Fxq 'return_value = 5' "../$repo-worker/calc.py"
+python3 - <<'AUDIT'
+import json
+from pathlib import Path
+worker=json.loads(Path('.matriz/ejecucion-obrero.json').read_text())
+verifier=json.loads(Path('.matriz/ejecucion-verificador.json').read_text())
+assert worker['directorio'].endswith('-worker')
+assert verifier['directorio']=='/matriz-prueba' and len(verifier['manifiesto_sha256'])==64
+assert worker['montaje']=='lectura y escritura' and worker['rc']==0
+assert worker['herramientas']==[{'herramienta':'shell','estado':'completed','rc_reportado':0}]
+assert 'no-publicar' not in json.dumps(worker)
+assert verifier['montaje']=='solo lectura' and verifier['rc']==0
+AUDIT
+git -C "../$repo-worker" restore calc.py
+rm -- "../$repo-worker/nuevo.txt"
 touch "../$repo-worker/Cargo.lock"
 git -C "../$repo-worker" -c user.name=Test -c user.email=test@example.org add Cargo.lock
 git -C "../$repo-worker" -c user.name=Test -c user.email=test@example.org commit -qm 'test: fixture de versiones'
 git merge --ff-only matriz/worker
 if CONTEXT7_API_KEY=prueba-no-guardar .matriz/matriz flujo --context7 'consulta simulada' >../respuesta 2>../avisos; then exit 1; fi
-[[ ! -e ../fake-logs/docs && $(wc -l <../fake-logs/runs) == 4 ]]
+[[ ! -e ../fake-logs/docs && $(wc -l <../fake-logs/runs) == 8 ]]
 grep -q 'Context7 no está disponible' ../avisos
 .matriz/delegar-obrero.sh --rapido 'resumen' >../resumen
 [[ $(wc -l <../resumen) == 12 && $(tail -1 ../fake-logs/runs) == ollama/matriz-qwen35-2b:* ]]
@@ -322,6 +368,15 @@ before=$(wc -l <../fake-logs/runs)
 [[ $(wc -l <../fake-logs/runs) == $((before+1)) && ! -e "../$repo-worker/nuevo.txt" ]]
 if "$matriz" flujo --local 'TEST-ROJA' <<<$'s\ns' >../flow 2>&1; then exit 1; fi
 [[ $(wc -l <../fake-logs/runs) == $((before+4)) ]]
+test_runs=$(wc -l <../fake-logs/runs)
+if "$matriz" test --local 'JSON-ROTO' <<<'s' >../flow 2>&1; then exit 1; fi
+grep -q 'JSON válido.*Extra data' ../flow
+! grep -Eq 'Autorizar prueba|SALIDA-PRIVADA-SIMULADA' ../flow
+! grep -q 'SALIDA-PRIVADA-SIMULADA' .matriz/ejecucion-test.json
+[[ $(wc -l <../fake-logs/runs) == $((test_runs+1)) ]]
+"$matriz" test --local 'Verifica el archivo existente' <<<'s' >../flow 2>&1 && exit 1
+grep -q 'salió con código' ../flow
+git -C "../$repo-worker" restore -- prueba_doctest.txt
 rm -- "../$repo-worker/nuevo.txt"
 cmp .matriz/perfil.json ../before
 python3 - <<'DOCS'
@@ -375,7 +430,8 @@ grep -q 'sin crear ramas' AGENTS.md
 [[ ! -e ../directo-worker ]]
 if .matriz/matriz obrero 'no sobrescribir' </dev/null; then exit 1; fi
 [[ ! -e nuevo.txt ]]
-git add AGENTS.md .gitignore; git commit -qm 'Proyecto directo de prueba'
+printf '>>> 2 + 2\n4\n' >prueba_doctest.txt
+git add AGENTS.md .gitignore prueba_doctest.txt; git commit -qm 'Proyecto directo de prueba'
 .matriz/matriz flujo 'directo' <<<$'s\ns' >../resultado-directo
 [[ -e nuevo.txt && ! -e ../directo-worker ]]
 git switch -qc otra
