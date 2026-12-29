@@ -30,6 +30,7 @@ def session(folder,term,width):
     from types import SimpleNamespace
 
     (folder/'.git').mkdir()
+    (folder/'caso.txt').touch()
     mode='normal'
     def execute(role,task,model,docs,ui):
         nonlocal mode
@@ -45,25 +46,41 @@ def session(folder,term,width):
                 while True:
                     ui.tick(job)
                     time.sleep(.02)
-            mode='fallo' if task=='fallo' else 'normal'
-            return plans[task] if task!='fallo' else single
+            mode=task
+            return plans.get(task,single)
         assert 'Tarea 1 — Conservar | y ||' in task and 'Aclarar el título' not in task
         assert '"tareas"' not in task and 'TAREA:' not in task
-        if role=='test': return '1 passed\nCOMANDO: python3 -I -m unittest caso'
+        if role=='obrero' and mode=='falla-obrero': raise SystemExit(17)
+        if role=='test': return '{"runner":"doctest","archivo":"caso.txt"}'
+        if role=='revisar' and mode=='dos':
+            assert task.startswith('La comprobación ya se ejecutó y superó')
+            assert 'Comprobación verificada · doctest · caso.txt · rc=0' in task
+            while not (folder/'fin-revision').exists():
+                ui.tick(job)
+                time.sleep(.02)
         return 'Resultado simulado'
+
+    def verify(proposal,approval,ui):
+        ui.verifier_started()
+        (folder/'verificacion').touch()
+        if mode=='dos':
+            while not (folder/'continuar').exists():
+                ui.tick(ui.jobs['test'],label='Verificador · Ejecutando prueba')
+                time.sleep(.02)
+        return (1 if mode=='fallo' else 0,'1 passed')
 
     real_run=app['sp'].run
     def subprocess_run(args,**kw):
         assert args[0]=='ollama',args
         assert args[1]=='show'
-        return SimpleNamespace(returncode=0,stdout='num_ctx 65536')
+        return SimpleNamespace(returncode=int((folder/'sin-modelo').exists()),stdout='num_ctx 65536')
     app.update(root=folder,worker=folder,profile={'mode':'eco','server':'shared'},
                roles={r:'ollama/matriz-qwen35-4b:64k' for r in app['AGENTS']},
                git=lambda _root,*a: str(folder) if 'rev-parse' in a else '',
                validate=lambda:None,chosen_docs=lambda:(),ollama_session=lambda _:nullcontext(),
                execute=execute,resources=lambda:(8,0),release=lambda m:None,
-               change_entries=lambda _:[(' M','README.md',None)],tracked_snapshot=lambda:'',tree_snapshot=lambda:'',
-               run_test_command=lambda *a:(1 if mode=='fallo' else 0,'1 passed'))
+               change_entries=lambda _:[(' M','README.md',None)],tracked_snapshot=lambda:'base',tree_snapshot=lambda:'',review_context=lambda:' M README.md\n+Texto',
+               run_test_command=verify)
     # Fuerza fotogramas completos para probar texto visible, incluso cuando
     # ncurses enviaría solo las celdas que cambiaron.
     wrapper=curses.wrapper
@@ -123,9 +140,14 @@ def check(folder,term,width):
         os.write(fd,b'\x1b[15~'); wait('F6 Mostrar etapas','Ctrl+C Detener')
         os.write(fd,b'\x03'); wait('RESULTADO','Detenido','Revisión: sin iniciar')
         assert roles()==['plan']
-        send('/auto on'); wait('Delegación automática')
+        send('/auto on'); wait('aprobación explícita')
         send('/plan único')
         wait('PLANIFICADOR','Tarea 1 — Conservar | y ||','Enter Revisar tarea')
+        (folder/'sin-modelo').touch()
+        send('objetivo sin modelo'); wait('Falta ','ollama/matriz-qwen35-4b:64k')
+        assert roles()==['plan']*2
+        (folder/'sin-modelo').unlink()
+        send('/tarea 1'); wait('No hay tareas disponibles')
         for bad in ('prosa','falta','extra','duplicado'):
             send(bad); wait('Plan no válido','No se delegó')
             send('/tarea 1'); wait('No hay tareas disponibles')
@@ -140,24 +162,65 @@ def check(folder,term,width):
         os.write(fd,b'\x1b'); time.sleep(.1); os.write(fd,b'\x15')
         os.write(fd,b'/tarea '); time.sleep(.06)
         os.write(fd,b'\x1b[17~'); wait('F6 Ocultar etapas','/tarea')
-        send('1'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','Enter Rechazar')
+        send('1'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','[ Aprobar ]','[ Rechazar ]')
         time.sleep(.05); send('')
-        frame=wait('SISTEMA','Plan rechazado · No se delegó','tarea')
+        wait('[ Aprobar ]','[ Rechazar ]')
+        assert roles()==['plan']*7
+        termios.tcsetwinsize(fd,(7,24))
+        wait('Amplía para confirmar')
+        os.write(fd,b'\x1bOD\r'); wait('[ Aprobar ]')
+        assert roles()==['plan']*7
+        termios.tcsetwinsize(fd,(24,width))
+        wait('[ Aprobar ]','[ Rechazar ]')
+        os.write(fd,b'\x1b'); wait('PLAN','Enter Revisar tarea','Plan conservado')
+        assert roles()==['plan']*7
+        send('/tarea 2'); wait('[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOC'); wait('[›Rechazar‹]'); send('')
+        frame=wait('SISTEMA','Tarea 2 rechazada · No se delegó')
         assert b'Solo plan.' not in frame and b'Rechazado. La' not in frame
         assert roles()==['plan']*7
-        send('/tarea 1'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','Enter Rechazar')
-        time.sleep(.05); send('s'); wait('Autorizar prueba'); time.sleep(.05); send('s'); wait('RESULTADO','SISTEMA','Flujo completo','Pruebas: verificadas','Revisión: terminada')
+        send('/tarea 2'); wait('Esta tarea fue rechazada.')
+        send('/tarea 1'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOD'); wait('[›Aprobar‹]')
+        os.write(fd,b'\r\r\r')
+        wait('Tarea · En espera','Tarea · Ejecutando','Tarea · Verificando','Autorizar prueba')
+        assert roles()==['plan']*7+['obrero','test']
+        assert not (folder/'verificacion').exists()
+        time.sleep(.05); send('s'); wait('Verificador · Ejecutando prueba')
+        os.write(fd,b'\x1b[15~'); wait('Actividad · Pruebas','EN VIVO')
+        os.write(fd,b'\x1b[15~'); wait('Tarea · Verificando')
+        os.write(fd,b'\x1b[17~'); wait('F6 Mostrar etapas','Tarea · Verificando')
+        (folder/'continuar').touch()
+        frame=wait('SISTEMA · REVISIÓN','Tarea · Verificando · Ficha 1','VERIFICADOR','Comprobación superada')
+        assert 'Tarea · Completada'.encode() not in frame
+        os.write(fd,b'\x1b[15~'); wait('Actividad · Revisor','Resultado del Verificador')
+        os.write(fd,b'\x1bOD'); wait('Actividad · Pruebas')
+        os.write(fd,b'\x1bOD'); wait('Actividad · Obrero','Planificador → Obrero','Recibe: ficha','aprobada')
+        os.write(fd,b'\x1b[15~'); wait('Tarea · Verificando')
+        (folder/'fin-revision').touch()
+        wait('RESULTADO','SISTEMA','Flujo completo','Tarea · Completada · Ficha 1','Pruebas: verificadas','Revisión: terminada')
         assert roles()==['plan']*7+['obrero','test','revisar']
         send('/help'); wait('ATAJOS')
         os.write(fd,b'\x1b[5~'); wait('Fin: volver')
-        os.write(fd,b'\x1b[17~'); wait('F6 Mostrar etapas','Fin: volver')
+        os.write(fd,b'\x1b[17~'); wait('F6 Ocultar etapas','Fin: volver')
         os.write(fd,b'\x1b[6~')
         send('/tarea 1'); wait('Esta tarea ya se completó')
-        send('fallo'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','Enter Rechazar')
-        time.sleep(.05); send('s'); wait('SISTEMA · EJECUCIÓN','Autorizar prueba'); time.sleep(.05); send('s'); wait('Flujo interrumpido','Pruebas: fallidas','Revisión: sin iniciar')
+        send('fallo'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOD'); wait('[›Aprobar‹]'); send(''); wait('SISTEMA · EJECUCIÓN','Autorizar prueba'); time.sleep(.05); send('s'); wait('Flujo interrumpido','Tarea · Fallida','Pruebas: fallidas','Revisión: sin iniciar')
         assert roles()[-3:]==['plan','obrero','test']
-        send('único'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','Enter Rechazar')
-        time.sleep(.05); send('')
+        send('falla-obrero'); wait('[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOD'); wait('[›Aprobar‹]'); send('')
+        wait('Tarea · Fallida','Pruebas: sin iniciar','Revisión: sin iniciar')
+        assert roles()[-3:]==['test','plan','obrero']
+        send('único'); wait('[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1b'); wait('Enter Revisar tarea')
+        after_plan=roles()
+        send('/tarea 1'); wait('[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOC'); wait('[›Rechazar‹]'); send('')
+        wait('Tarea 1 rechazada · No se delegó')
+        assert roles()==after_plan and after_plan[-1]=='plan'
+        send('único'); wait('SISTEMA · PENDIENTE DE APROBACIÓN','PLANIFICADOR','[ Aprobar ]','[ Rechazar ]')
+        time.sleep(.05); os.write(fd,b'\x1bOC'); wait('[›Rechazar‹]'); send('')
         frame=wait('RESULTADO','SISTEMA','Plan rechazado · No se delegó','Pruebas: sin iniciar','Revisión: sin iniciar')
         assert b'Solo plan.' not in frame and b'Rechazado. La' not in frame
         assert roles()[-1]=='plan'

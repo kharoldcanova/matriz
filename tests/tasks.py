@@ -248,32 +248,51 @@ class Scope(unittest.TestCase):
         self.assertEqual(verdict('sin recuento'),'indeterminada')
         self.assertEqual(verdict(''),'indeterminada')
 
-    def test_failed_test_stops_before_review(self):
+    def test_model_claim_is_not_a_test_proposal(self):
         from unittest.mock import Mock
         calls=[]; outs={'plan':self.single(),'obrero':'ok','test':'ejecutadas/total: 0/1 · fallidas: 1 · aprobadas: 0\nCOMANDO: python3 -I -m unittest caso'}
         def fake(role,*args): calls.append(role); return outs[role]
         ui=Mock(auto=True); ui.jobs={r:app['Meter'](r,'fake') for r in (*outs,'revisar')}
+        ui.confirm.return_value=True
         route={r:'fake' for r in (*outs,'revisar')}
-        with patch.dict(app,worker=Path.cwd(),execute=fake,validate=lambda:None,tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=lambda *a:(0,'')):
-            with self.assertRaisesRegex(SystemExit,'agente reportó'): app['run_steps'](route,'obj true',True,(),ui)
+        run=Mock()
+        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=run):
+            with self.assertRaisesRegex(SystemExit,'JSON válido'): app['run_steps'](route,'obj true',True,(),ui)
         self.assertEqual(calls,['plan','obrero','test'])
+        run.assert_not_called()
+        ui.confirm.assert_called_once()
+        self.assertTrue(ui.confirm.call_args.kwargs['plan'])
+        self.assertIn('Línea 1, columna 1',ui.test_detail)
+        self.assertIn('COMANDO:',ui.test_detail)
+        self.assertNotIn('COMANDO:',str(ui.log.call_args_list))
 
     def test_command_exit_overrides_agent_claim(self):
         from unittest.mock import Mock
-        calls=[]; outs={'plan':self.single(),'obrero':'ok','test':'aprobadas: 1 · fallidas: 0\nCOMANDO: python3 -I -m unittest caso'}
+        calls=[]; outs={'plan':self.single(),'obrero':'ok','test':json.dumps({'runner':'unittest','archivo':'tasks.py'})}
         def fake(role,*args): calls.append(role); return outs[role]
         ui=Mock(auto=True); ui.jobs={r:app['Meter'](r,'fake') for r in (*outs,'revisar')}
+        ui.confirm.return_value=True
         route={r:'fake' for r in (*outs,'revisar')}
-        with patch.dict(app,worker=Path.cwd(),execute=fake,validate=lambda:None,tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=lambda *a:(3,'rc=3')):
+        with patch.dict(app,worker=Path(__file__).resolve().parent,execute=fake,validate=lambda:None,review_context=lambda:'',tree_snapshot=lambda:'',tracked_snapshot=lambda:'x',run_test_command=lambda *a:(3,'rc=3')):
             with self.assertRaisesRegex(SystemExit,'código 3'): app['run_steps'](route,'obj true',True,(),ui)
         self.assertEqual(calls,['plan','obrero','test'])
 
-    def test_parse_test_command(self):
-        parse=app['parse_test_command']
-        self.assertEqual(parse('texto\nCOMANDO: python3 -m pytest -q'),['python3','-m','pytest','-q'])
-        self.assertIsNone(parse('sin comando'))
-        self.assertIsNone(parse('COMANDO: true; rm -rf x'))
-        self.assertIsNone(parse('COMANDO: true\nCOMANDO: true'))
+    def test_parse_test_proposal(self):
+        parse=app['parse_test_proposal']
+        self.assertEqual(parse('{"runner":"unittest","archivo":"test_calc.py"}'),
+                         {'runner':'unittest','archivo':'test_calc.py'})
+        for invalid in ('sin propuesta','{"runner":"unittest","runner":"pytest","archivo":"a.py"}',
+                        '{"runner":"unittest","archivo":"a.py","args":[]}', '{"runner":"unittest"}'):
+            with self.assertRaises(ValueError): parse(invalid)
+        for invalid,reason in (
+            ('```json\n{}\n```','Línea 1, columna 1'),
+            ('{} {}','Extra data'),
+            ('{"runner":"unittest","runner":"pytest","archivo":"a.py"}','clave duplicada'),
+            ('{"runner":NaN,"archivo":"a.py"}','valor no permitido'),
+            (' '*2049,'2048 caracteres'),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError,reason):
+                parse(invalid)
 
     def test_cli_plan_rejected_stops_delegation(self):
         calls=[]
@@ -282,6 +301,18 @@ class Scope(unittest.TestCase):
             app['run_steps']({'plan':'fake','obrero':'fake'},'obj',True,(),None)
         self.assertEqual(calls,['plan'])
         approval.assert_called_once()
+
+    def test_external_plan_needs_approval_independently_of_old_auto_preference(self):
+        for decision in (None,False):
+            with self.subTest(decision=decision):
+                ui=unittest.mock.Mock(auto=True,execution_state=None)
+                ui.confirm.return_value=decision
+                ui.jobs={'plan':app['Meter']('plan','external/model')}
+                with patch.dict(app,execute=unittest.mock.Mock(return_value=self.single()),validate=lambda:None):
+                    app['run_steps']({'plan':'external/model','obrero':'fake'},'obj',True,(),ui)
+                    self.assertEqual(app['execute'].call_count,1)
+                ui.confirm.assert_called_once()
+                ui.start_task.assert_not_called()
 
     def test_approved_task_route_skips_plan(self):
         assigned={r:'ollama/matriz-qwen35-4b:16k' for r in ('plan','obrero','rapido','test','revisar','explore')}

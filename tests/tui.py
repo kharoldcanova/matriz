@@ -23,7 +23,7 @@ for shortcut in ns['FLOW_SHORTCUTS']:
     assert suggest(shortcut) is None and 'F4' in ns['command_help'](shortcut)
 for name in (*ns['COMMANDS'],*ns['ALIASES']): assert suggest(name)[0][0]==name
 assert [name for name,_,_ in suggest('/mo')]==['/models']
-assert [name for name,_,_ in suggest('/auto ')]==['/auto off','/auto on']
+assert suggest('/auto ') is None
 assert suggest('/inexistente')==[] and suggest('texto /') is None and suggest('/plan tarea') is None
 
 assert ns['command_help']('/ruta')==ns['command_help']('ruta')
@@ -125,7 +125,7 @@ try:
     assert b'Ctrl+C Detener' in frame
     for _ in range(1 if b'Acciones  1/4' in frame else 2): os.write(fd,b'\x1bOB');time.sleep(.03)
     os.write(fd,b'\r')  # Abre Configuración con 6 opciones.
-    wait(('Configuración  1/6','Ajustes'))
+    wait((f"Configuración  1/{len(ns['group_options']('configuracion'))}",'Ajustes'))
     os.write(fd,b'\x1b');wait('Escribe el objetivo')
     os.write(fd,b'/')
     frame=wait(('Modelos, modo local/externo',))
@@ -161,8 +161,7 @@ try:
     os.write(fd,b'/hlp\x1b');wait('historial')
     os.write(fd,b'\x1bOD\x1bOD\x1bOA\x1b[A');wait('revisar README')
     os.write(fd,b'\x1bOB\x1b[B');send('e');wait('Ctrl+C Detener')
-    os.write(fd,b'/auto ');wait('Pedir aprobación del plan')
-    send('');wait('Se pedirá aprobación del plan')
+    send('/auto off');wait('aprobación explícita')
     send('/help ruta');wait('Para ejecutar')
     send('/clear');wait('Describe una tarea')
     send('/help');wait('SEGURIDAD')
@@ -178,22 +177,22 @@ try:
     else: raise AssertionError('El planificador local no llegó al doble HTTP')
     os.write(fd,b'\x1b[15~');wait('EN VIVO')
     size(23,46);wait('┊');size(36,118);wait('▷')
-    (Path(os.environ['SMOKE_LOG_HOME'])/'continuar').touch();wait('Delegar este plan');time.sleep(.08);send('n');wait('Plan rechazado · No se delegó ninguna tarea')
+    (Path(os.environ['SMOKE_LOG_HOME'])/'continuar').touch();wait('Delegar este plan');time.sleep(.08);os.write(fd,b'\x1bOC');wait(('›','‹'));send('');wait('Plan rechazado · No se delegó ninguna tarea')
     time.sleep(.1);os.write(fd,b'\x1b[15~');wait('Actividad · Planificador')
     os.write(fd,b'\x1bOC');wait('No se inició este agente')
     os.write(fd,b'q');time.sleep(.1)
     assert not Path('../mi repo-worker/nuevo.txt').exists()
-    send('/auto on');wait('Delegación automática')
+    send('/auto on');wait('aprobación explícita')
     send('DIVIDIR-TUI');wait(('Enter Revisar tarea','Alcance: Ajustar el límite en src/primero.py','Alcance: Ajustar el diálogo en src/segundo.py'))
     assert not Path('../mi repo-worker/nuevo.txt').exists()
     os.write(fd,b'/');frame=wait(('Revisar tarea','Configuración'))
     assert b'Copiar plan / resultado' not in frame
     os.write(fd,b'\x1b');time.sleep(.1);os.write(fd,b'\x15')
     send('/tarea 3');wait('Número no válido')
-    send('/tarea 1');wait('solo esta tarea');time.sleep(.1);send('n');wait('Plan rechazado · No se delegó ninguna tarea')
+    send('/tarea 1');wait('solo esta tarea');time.sleep(.1);os.write(fd,b'\x1bOC');wait(('›','‹'));send('');wait('Tarea 1 rechazada · No se delegó')
     assert not Path('../mi repo-worker/nuevo.txt').exists()
-    send('/auto off');wait('Se pedirá aprobación del plan')
-    send('/tarea 2');wait(('solo esta tarea','Ctrl+C Detener'));time.sleep(.1);send('s')
+    send('/auto off');wait('aprobación explícita')
+    send('/tarea 2');wait(('solo esta tarea','Ctrl+C Detener'));time.sleep(.1);os.write(fd,b'\x1bOD');wait(('›','‹'));send('')
     wait('Autorizar prueba');time.sleep(.1);send('s')
     # Un único búfer nuevo tras aprobar la tarea 2 conserva todo el resumen,
     # incluso cuando ncurses escribe las tres líneas en la misma lectura.
@@ -242,7 +241,7 @@ try:
         if done: pid=0;assert rc==0;break
         time.sleep(.05)
     assert not pid
-    for label in (b'Crear plan',b'Revisar tarea',b'Enter Rechazar',b'Ctrl+C Detener'):
+    for label in (b'Crear plan',b'Revisar tarea',b'Enter Confirmar',b'Ctrl+C Detener'):
         assert label in seen,label
 finally:
     os.close(fd)
