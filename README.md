@@ -1,5 +1,19 @@
 # Matriz · Planificador bajo demanda
 
+**Proyecto discontinuado. Matriz no se recomienda para uso real.** El repositorio conserva el parche final y la documentación histórica del experimento. Los aprendizajes quedan como referencia para Agent Bootstrap. El desarrollo de Matriz termina aquí.
+
+| Corrida | Unitarias | Aceptación externa | Duración | Resultado |
+| --- | --- | --- | --- | --- |
+| Matriz histórica | Sin verificar | 4/5 | ≈3:58 | El Obrero dejó el árbol intacto. Pruebas rechazó la inspección por longitud. |
+| OpenCode directo | 4/4 | 5/5 | 2:21 | OpenCode corrigió el código y terminó su sesión. |
+| Matriz con el parche | 4/4 | 5/5 | 8:47 | El código pasó la evaluación externa. Tras dos intervenciones, el flujo se detuvo antes de Revisión por dependencias omitidas del snapshot. |
+
+La corrida histórica usó un runtime distinto del publicado en `fbe4307`. La causa de los errores de herramientas del Obrero quedó indeterminada. El [informe de cierre del benchmark](docs/benchmark-cierre.md) recoge las evidencias, los límites de la comparación y los aprendizajes.
+
+## Referencia histórica del prototipo
+
+Las instrucciones que siguen describen el funcionamiento de la versión experimental.
+
 Un instalador para Arch Linux y Omarchy. Solo hace falta transportar `setup-matriz.sh`; no necesitas clonar este repositorio ni instalar Rust. Bash inicia Python 3 (biblioteca estándar). La aplicación de consola ejecuta procesos únicamente al invocarla. No instala un demonio, temporizador ni interfaz gráfica.
 
 ## Uso diario: tres pasos
